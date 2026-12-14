@@ -973,6 +973,10 @@ void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
 }
 
 bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
+    return keep_draft_impl(st, idx, p, cap, true);
+}
+
+bool DraftPolicy::keep_draft_impl(ChainState& st, int idx, float p, int cap, bool probe) const {
     cap = std::clamp(cap, 1, max_t_);
     if (idx == 0) {
         st = ChainState{};
@@ -989,14 +993,26 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
             st.best_rows = rows;
         }
         // a width not measured yet is tried a few times when the chain is likely to hold that far
-        if (!fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= 0.15) st.best_rows = rows;
+        if (probe && !fixed_ && cost_n_[bk_][rows] < kProbes && st.q >= 0.15) st.best_rows = rows;
     }
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
     const double v1 = (st.e + st.q * a) / cost_ms(rows + 1);
     const double v2 = rows + 2 <= cap ? (st.e + st.q * a + st.q * a * a) / cost_ms(rows + 2) : 0.0;
-    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) ||
+           (probe && !fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+}
+
+int DraftPolicy::best_rows_for(const float* p, int n, int cap) const {
+    cap = std::clamp(cap, 1, max_t_);
+    if (cap <= 1 || p == nullptr || n <= 0) return 1;
+    ChainState st;
+    for (int i = 0; i < n && i < cap; ++i) {
+        const bool more = keep_draft_impl(st, i, p[i], cap, /*probe=*/false);
+        if (!more) break;
+    }
+    return std::clamp(st.best_rows, 1, cap);
 }
 
 double DraftPolicy::chain_rate(int match) const {

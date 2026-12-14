@@ -726,6 +726,11 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+if(STRATA_ENABLE_CUDA)
+  target_sources(strata_kernels PRIVATE src/kernels/cuda/expert_snapshot.cu)
+  add_executable(expert_snapshot_replay src/kernels/expert_snapshot_replay.cpp)
+  target_link_libraries(expert_snapshot_replay PRIVATE strata_kernels CUDA::cudart)
+endif()
 
 strata_cpu_kernels()
 

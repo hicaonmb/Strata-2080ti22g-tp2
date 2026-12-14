@@ -747,8 +747,11 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
     return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
 }
 
-// Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
-template<bool SmallK>
+// Bench override: -1 uses STRATA_SM75_Q6_MLP, 0 forces baseline, 1 forces candidate.
+int g_q6_mlp_override = -1;
+
+// Q6_K generic MMVQ: QK=256, QI=32, four blocks per iteration.
+template<bool SmallK, bool Prefetch = false>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
@@ -759,14 +762,47 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
-    for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
-        const int kby = kbx * 8;
+    if constexpr (Prefetch) {
+        // Software-pipeline adjacent K blocks: stage both weight and activation cache lines
+        // before consuming the current block. Keep the accumulation order unchanged.
+        const int first = tid / 32;
         const int kqs = tid % 32;
+        if (row0 < n_out && first < blocks_per_row) {
+            const int next = first + BLOCKS_PER_ITER;
+            if (next < blocks_per_row) {
+                const std::size_t next_block = std::size_t(row0) * blocks_per_row + next;
+#if !defined(__HIPCC__)
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(w + next_block));
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(x + next * 8));
+#endif
+            }
+            const int kby = first * 8;
+            const std::size_t block = std::size_t(row0) * blocks_per_row + first;
+            tmp[0] += q6_q8_dot(w + block, x + kby, kqs);
+        }
+        for (int kbx = first + BLOCKS_PER_ITER; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+            const int kby = kbx * 8;
+            const int next = kbx + BLOCKS_PER_ITER;
+            if (next < blocks_per_row) {
+                const std::size_t next_block = std::size_t(row0) * blocks_per_row + next;
+#if !defined(__HIPCC__)
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(w + next_block));
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(x + next * 8));
+#endif
+            }
+            const std::size_t block = std::size_t(row0) * blocks_per_row + kbx;
+            tmp[0] += q6_q8_dot(w + block, x + kby, kqs);
+        }
+    } else {
+        for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+            const int kby = kbx * 8;
+            const int kqs = tid % 32;
 #pragma unroll
-        for (int i = 0; i < ROWS; ++i) {
-            if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += q6_q8_dot(w + block, x + kby, kqs);
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += q6_q8_dot(w + block, x + kby, kqs);
+                }
             }
         }
     }
@@ -3417,6 +3453,8 @@ bool q2_0_warp_rows_on() {
 }
 }  // namespace
 
+void native_q6_mmvq_mlp_tune(int enable) { g_q6_mlp_override = enable < 0 ? -1 : (enable != 0); }
+
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
@@ -3613,6 +3651,27 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         launch_check();
         return;
     }
+#if !defined(__HIPCC__)
+    // Opt-in SM75 T=1 memory-level-parallelism experiment for ISTA's 6144x2560 Q6_K projection.
+    // Default remains the established kernel; arithmetic/accumulation order in the candidate is unchanged.
+    const char* q6_mlp_env = std::getenv("STRATA_SM75_Q6_MLP");
+    bool q6_mlp = q6_mlp_env && std::strcmp(q6_mlp_env, "1") == 0;
+    if (g_q6_mlp_override >= 0) q6_mlp = g_q6_mlp_override != 0;
+    if (q6_mlp && n_in == 6144 && n_out == 2560) {
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            major == 7 && minor == 5) {
+            const auto* pw = static_cast<const Q6KBlock*>(weights);
+            const auto* px = static_cast<const Q81Block*>(x_q8_1);
+            native_q6_k_mmvq_kernel<false, true><<<unsigned(n_out), dim3(WARP, WARPS), 0,
+                                                       static_cast<cudaStream_t>(stream)>>>(pw, px, y, n_in, n_out);
+            launch_check();
+            return;
+        }
+    }
+#endif
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -3973,12 +4032,12 @@ constexpr IlPf58 kIlPf58_70[] = {
 // The plain multi-column kernels are bound by dp4a throughput on Turing from 2 columns on (IQ4_XS 2560x10240 at 4
 // columns 81.1 -> 37.4 us, the Q5_K head 1671 -> 1045 us); bitwise equal to native_mmvq.  No one-column table here:
 // the engine's dedicated single-column kernels (native_q3_k_mmvq) sum in another order, and the gain was 0.5%.
-constexpr IlRows kIlRows_75[] = {
-    {23, {{2, 2, 2, 2, 2}, {2, 2, 4, 2, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+constexpr IlRows kIlRows_75[] = {   // Turing: 2x RTX 2080 Ti 22 GB (SM 1650 MHz), mmvq_il_parity --bench --emit-table, 2026-11-29
+    {23, {{0, 2, 2, 2, 2}, {2, 2, 4, 2, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
     {12, {{0, 4, 2, 4, 4}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 4, 2, 2, 4}, {1, 4, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 2, 1}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
-    {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
+    {13, {{0, 4, 2, 4, 4}, {0, 4, 2, 2, 4}, {1, 1, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 2, 2, 2}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 1}}},   // Q6_K
+    {11, {{1, 2, 4, 4, 2}, {1, 2, 4, 2, 2}, {1, 2, 2, 2, 2}}},   // Q3_K
 };
 // 147-verify: 5-8 columns (a verify window of 5+ rows) by n_out class, per architecture; 0 = native_mmvq's kernels.  Every
 // choice is bitwise native_mmvq's output (mmvq_il_parity, T 1-8), so a table is only speed.  Measured on an RTX PRO 5000
@@ -4006,9 +4065,22 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+// Turing's 5-8 column path is the engine default (kIlRows58_75 below, STRATA_MMVQ_IL_WIDE=0 turns it off; the
+// whole interleaved path also follows STRATA_SM75_PERF / STRATA_SM75_IL).
+constexpr IlRows58 kIlRows58_75[] = {   // Turing: 2x RTX 2080 Ti 22 GB (SM 1650 MHz), mmvq_il_parity --bench --emit-table, 2026-11-29
+    // At 5-8 columns Turing is dp4a-bound like at 2-4: the plain multi-column kernel's 2-row path takes 32-44% off every
+    // K-quant shape here (Q5_K head 2560x248320 at T=5 2247.9 -> 1453.8 us; the draft head 966.7 -> 633.2 us;
+    // Q6_K 2560x10240 99.9 -> 68.2 us).  The parity run over T 1-8 ended "OK ... bitwise".
+    {23, {{2, 4, 4, 2, 2}, {2, 4, 2, 2, 2}, {2, 4, 4, 2, 2}, {4, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 2, 4, 2, 2}, {2, 2, 4, 4, 4}, {4, 2, 2, 4, 4}, {1, 4, 2, 2, 2}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 2}, {4, 4, 2, 2, 2}, {4, 2, 2, 2, 2}, {1, 2, 2, 4, 4}}},   // Q5_K
+    {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 4, 2, 2, 2}}},   // Q6_K
+    {11, {{0, 2, 4, 2, 2}, {2, 4, 4, 2, 2}, {4, 2, 2, 2, 4}, {4, 4, 4, 4, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
+    {75, kIlRows58_75, sizeof(kIlRows58_75) / sizeof(IlRows58)},   // Turing (RTX 20)
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
@@ -4214,6 +4286,39 @@ bool il_arch_ok() {
     return ok[dev] > 0;
 }
 }  // namespace
+
+bool sm75_q6_projection_on(int type, int n_in, int n_out, int ncols) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_SM75_Q6_PROJECTION");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (!enabled || type != 14 || !g_multi_exact || ncols < 1 || ncols > 2 ||
+        !((n_in == 2560 && n_out == 10240) || (n_in == 6144 && n_out == 2560 && ncols == 2))) return false;
+    if (ncols >= dense_i8_tc_min_t() && dense_i8_tc_decode_enabled()) return false;
+    // Cached per device: this runs for every Q6 projection of every window (~140 per window), and the two attribute
+    // queries cost more on the host than the kernel switch saves when they run per call.
+    static int cached_dev = -1;
+    static bool cached_ok = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (dev != cached_dev) {
+        int major = 0, minor = 0;
+        cached_ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                    major == 7 && minor == 5 && sm75_il_on(major, minor);
+        cached_dev = dev;
+    }
+    return cached_ok;
+}
+
+void sm75_q6_projection(const void* weights, const void* xq, const void* x_il, float* y,
+                        int n_in, int n_out, int ncols, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (n_in == 6144) launch_il<IlQ6K, 1>(weights, x_il, y, n_in, n_out, ncols, s, 3);
+    else launch_il<IlQ6K, 2>(weights, ncols == 1 ? xq : x_il, y, n_in, n_out, ncols, s, 3);
+    strata::dispatch::kernel(strata::dispatch::kDense, 33, 14, n_in, n_out, ncols);
+    launch_check();
+}
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;

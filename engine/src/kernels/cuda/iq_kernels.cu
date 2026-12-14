@@ -6,6 +6,7 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -1130,12 +1131,16 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
 template<> inline constexpr bool kSplit<18> = true;
 template<> struct Split<18> {   // IQ3_XXS
     struct W { int g[8]; int ls; float dw; };
-    template<bool STAGE_GRID = false>
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+    struct Packed { int2 qs; uint32_t aux; decltype(block_iq3_xxs::d) d; };
+    __device__ static __forceinline__ Packed load_packed(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
-        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* q3 = (const uint8_t*) &q3_packed;
-        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+        return {make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1)),
+                (uint32_t) get_int_b2(bq3->qs, QK_K / 16 + iqs / 2), bq3->d};
+    }
+    template<bool STAGE_GRID = false>
+    __device__ static __forceinline__ W decode(const Packed& packed, int, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* q3 = (const uint8_t*) &packed.qs;
+        const uint32_t aux32 = packed.aux;
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3xxs_grid;
         W r;
 #pragma unroll
@@ -1157,8 +1162,12 @@ template<> struct Split<18> {   // IQ3_XXS
             }
         }
         r.ls = aux32 >> 28;
-        r.dw = __half2float(bq3->d);
+        r.dw = __half2float(packed.d);
         return r;
+    }
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+        return decode<STAGE_GRID>(load_packed(vbq, kbx, iqs), iqs, s_grid);
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
@@ -1180,14 +1189,17 @@ template<> struct Split<18> {   // IQ3_XXS
 template<> inline constexpr bool kSplit<21> = true;
 template<> struct Split<21> {   // IQ3_S
     struct W { int g[8]; int ls; float dw; };
-    template<bool STAGE_GRID = false>
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+    struct Packed { int2 qs; int signs; uint8_t qh, scales; decltype(block_iq3_s::d) d; };
+    __device__ static __forceinline__ Packed load_packed(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        return {make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1)),
+                get_int_b2(bq3->signs, iqs / 2), bq3->qh[iqs / 2], bq3->scales[iqs / 4], bq3->d};
+    }
+    template<bool STAGE_GRID = false>
+    __device__ static __forceinline__ W decode(const Packed& packed, int iqs, const uint32_t* __restrict__ s_grid) {
+        const uint8_t* qs = (const uint8_t*) &packed.qs;
+        const int qh = packed.qh;
+        const uint8_t* signs_packed_8 = (const uint8_t*) &packed.signs;
         const uint32_t* grid = STAGE_GRID ? s_grid : iq3s_grid;
         W r;
 #pragma unroll
@@ -1207,9 +1219,13 @@ template<> struct Split<21> {   // IQ3_S
                 r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
             }
         }
-        r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
-        r.dw = __half2float(bq3->d);
+        r.ls = 1 + 2 * ((packed.scales >> ((iqs << 1) & 0x04)) & 0x0F);
+        r.dw = __half2float(packed.d);
         return r;
+    }
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+        return decode<STAGE_GRID>(load_packed(vbq, kbx, iqs), iqs, s_grid);
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
         int sumi = 0;
@@ -1917,38 +1933,80 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 
 // 147-verify: row_dot_80_sub16 for two rows (a gate row and its up row) at once, both rows' weight loads of a step issued
 // before either is applied; each row's sums are row_dot_80_sub16's, in its order (the same bits).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, bool LOOKAHEAD = false, bool PAD_ACT = false>
 __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
-                                                  const uint32_t* __restrict__ s_grid = nullptr) {
+                                                  const uint32_t* __restrict__ s_grid = nullptr, int x_pitch_words = 0) {
     using F = Fmt<TY>;
     using S = Split<TY>;
+    auto activation = [&](int c, int kbx) -> const block_q8_1* {
+        const int block = kbx * (F::qk / 32);
+        if constexpr (PAD_ACT)
+            return reinterpret_cast<const block_q8_1*>(reinterpret_cast<const int*>(x) + (size_t)c * x_pitch_words + (size_t)block * 9);
+        else return x + off[c] + block;
+    };
 #pragma unroll
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
-    for (int k = t; k < 80; k += 32) {
-        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
-#pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) {
-                sa[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                sb[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
-            }
-    }
     float a16[NC], b16[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
-    for (int k = t + 16; k < 64; k += 32) {
-        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+    if constexpr (LOOKAHEAD) {
+        // Strata #7518: load the next packed weight words before decoding and
+        // applying the current ones. Keep the two original logical lane sums.
+        static_assert((TY == 18 || TY == 21) && F::ipb == 8);
+        auto accumulate = [&](auto steps, int first, float (&a)[NC], float (&b)[NC]) {
+            constexpr int nsteps = decltype(steps)::value;
+            const int iqs = F::step * (t % F::ipb);
+            int kbx = first / F::ipb;
+            auto pa = S::load_packed(ra, kbx, iqs);
+            auto pb = S::load_packed(rb, kbx, iqs);
+#pragma unroll 1
+            for (int i = 0; i < nsteps; ++i, kbx += 32 / F::ipb) {
+                typename S::Packed next_a, next_b;
+                if (i + 1 < nsteps) {
+                    next_a = S::load_packed(ra, kbx + 32 / F::ipb, iqs);
+                    next_b = S::load_packed(rb, kbx + 32 / F::ipb, iqs);
+                }
+                const auto wa = S::template decode<STAGE_GRID>(pa, iqs, s_grid);
+                const auto wb = S::template decode<STAGE_GRID>(pb, iqs, s_grid);
 #pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) {
-                a16[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                b16[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
+                for (int c = 0; c < NC; ++c) {
+                    if (EXACT_N || c < n) {
+                        const auto* xk = activation(c, kbx);
+                        a[c] += S::apply(wa, xk, iqs);
+                        b[c] += S::apply(wb, xk, iqs);
+                    }
+                }
+                if (i + 1 < nsteps) { pa = next_a; pb = next_b; }
             }
+        };
+        accumulate(std::integral_constant<int, 3>{}, t, sa, sb);
+        accumulate(std::integral_constant<int, 2>{}, t + 16, a16, b16);
+    } else {
+        for (int k = t; k < 80; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
+            const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) {
+                    const auto* xk = activation(c, kbx);
+                    sa[c] += S::apply(wa, xk, iqs);
+                    sb[c] += S::apply(wb, xk, iqs);
+                }
+        }
+        for (int k = t + 16; k < 64; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
+            const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) {
+                    const auto* xk = activation(c, kbx);
+                    a16[c] += S::apply(wa, xk, iqs);
+                    b16[c] += S::apply(wb, xk, iqs);
+                }
+        }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
@@ -4454,6 +4512,21 @@ bool expdec_gu(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cuda
                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, float* gate,
                float* up) {
     if (!expdec_mode() || g_old_kernels) return false;
+#if !defined(__HIPCC__)
+    // The selected-format experiment also limits CUDA-layout PCIe calls to that family.
+    static const int selected_type = [] {
+        const char* v = std::getenv("STRATA_SM75_EXPDEC_GU_TYPE");
+        return v && std::strcmp(v, "22") == 0 ? 22 : 0;
+    }();
+    if (selected_type != 0 && L.gu_type != selected_type) {
+        int dev = -1, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            if (strata::is_sm75(major, minor)) return false;
+        }
+    }
+#endif
     if (!expdec_gu_ok(L)) { expdec_note(L, true, false, s, gy, cap_groups); return false; }
     expdec_note(L, true, true, s, gy, cap_groups);
     switch (L.gu_type) {
@@ -6595,7 +6668,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-template<int TG>
+template<int TG, bool LOOKAHEAD = false, bool PAD_ACT = false>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -6633,7 +6706,16 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     const float s_up   = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 1) : 1.0f;
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
     const int r0 = blockIdx.x * 32;
+    // Candidate layout: 32-word (128-byte) padded token pitch aligns each token's start to a bank-phase boundary.
+    // Consumers still traverse one token at a time, so benefit is an explicit experiment, not assumed.
+    const int sx_words = xb * 9;
+    const int sx_stride = PAD_ACT ? ((sx_words + 31) & ~31) : sx_words;
+    if constexpr (PAD_ACT) static_assert(TG == 18 || TG == 21, "padded activation layout is IQ3 only");
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    auto sx_at = [&](int token_slot, int block) -> const block_q8_1* {
+        if constexpr (PAD_ACT) return (const block_q8_1*)(sx_raw + (size_t)token_slot * sx_stride + (size_t)block * 9);
+        else return sx + (size_t)token_slot * xb + block;
+    };
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
@@ -6643,7 +6725,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * sx_stride + i] = src[i];
         }
         __syncthreads();
         if (kSplit<TG> && (nb * F::ipb == 80)) {
@@ -6663,8 +6745,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
-                        row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                      (const uint32_t*) sgrid);
+                        row_dot2_80_sub16<TG, NTC, true, kStageSplit, LOOKAHEAD, PAD_ACT>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                                 (const uint32_t*) sgrid, sx_stride);
                         if (t16 == 0) {
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) { res[j][i0] = s0[j]; res[j][i1] = s1[j]; }
@@ -6695,14 +6777,14 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                             const auto rw1 = Split<TG>::template load<kStageSplit>(w1, kbx, iqs, (const uint32_t*) sgrid);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                const block_q8_1* xk = sx_at(j, kbx * (F::qk / 32));
                                 s0[j] += Split<TG>::apply(rw0, xk, iqs);
                                 s1[j] += Split<TG>::apply(rw1, xk, iqs);
                             }
                         } else {
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
-                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                const block_q8_1* xk = sx_at(j, kbx * (F::qk / 32));
                                 const float a = DotG<TG, 1>::f(w0, xk, kbx, iqs, sgrid);
                                 const float b = DotG<TG, 1>::f(w1, xk, kbx, iqs, sgrid);
                                 s0[j] += a;
@@ -6818,6 +6900,18 @@ int sm75_down_em(int em0, int64_t cap_groups) {
 #else
 int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
+
+static int g_iq3_fused_gu_override = -1;
+static int g_sm75_moe_fused_override = -1;
+static int g_sm75_iq3_lookahead_override = -1;
+static int g_sm75_iq3_padded_override = -1;
+// Counts host launches (including graph capture), for the offline snapshot replay.
+static thread_local uint64_t g_sm75_iq3_lookahead_launches = 0;
+void native_expert_set_iq3_fused_gu(int on) { g_iq3_fused_gu_override = on; }
+void native_expert_set_sm75_moe_fused(int on) { g_sm75_moe_fused_override = on; }
+void native_expert_set_sm75_iq3_lookahead(int on) { g_sm75_iq3_lookahead_override = on; }
+void native_expert_set_sm75_iq3_padded(int on) { g_sm75_iq3_padded_override = on; }
+uint64_t native_expert_sm75_iq3_lookahead_launches() { return g_sm75_iq3_lookahead_launches; }
 
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
@@ -7082,11 +7176,58 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+namespace {
+// Sampling is opt-in. Counts are read in stream order, including during graph replay.
+__global__ void expert_sample_start_kernel(unsigned long long* timing, const int32_t* n_groups,
+                                           const int32_t* grp_start) {
+    for (int i = 0; i < 4; ++i) timing[i] = 0;
+    const int ng = *n_groups;
+    timing[4] = (unsigned long long) ng;
+    timing[5] = (unsigned long long) (grp_start[ng] - grp_start[0]);
+    unsigned long long t;
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    timing[0] = t;
+}
+__global__ void expert_sample_fused_boundary_kernel(unsigned long long* timing) {
+    unsigned long long t;
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    timing[1] = timing[2] = t;
+}
+struct ExpertSampleScope {
+    unsigned long long* timing;
+    void* stream;
+    ~ExpertSampleScope() { if (timing) gpu_stamp(timing, 3, stream); }
+};
+}  // namespace
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    native_expert_grouped_sampled(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                  x_q8_1, scratch, out, stream, grid_groups, nullptr);
+}
+
+void native_expert_grouped_sampled(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                                   int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                                   int64_t grid_groups, unsigned long long* timing) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    ExpertSampleScope sample_scope{timing, stream};
+    if (timing) expert_sample_start_kernel<<<1, 1, 0, s>>>(timing, n_groups, grp_start);
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
@@ -7103,7 +7244,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     // (OWN-I8: this fallback no longer hands its calls to native_expert_i8: that kernel reads its own activation image, native_expert_i8_quantize's, and this call's rows are q8_1
     //  blocks.  The prompt path's MMQ groups, where the kernel was measured, quantize the image themselves.)
-    cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
@@ -7203,7 +7343,54 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    // Opt-in sm75 fused full-call experiment: GU and q8_1 activation quantization are fused;
+    // em0 remains unchanged so down retains its original layout and cap_groups rule.
+    bool sm75_iq3_fused = false;
+    bool sm75_moe_fused = false;
+    bool sm75_iq3_lookahead = false;
+    bool sm75_iq3_padded = false;
+#if !defined(__HIPCC__)
+    static const bool iq3_fused_on = [] {
+        const char* v = std::getenv("STRATA_SM75_IQ3_FUSED_GU");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool moe_fused_on = [] {
+        const char* v = std::getenv("STRATA_SM75_MOE_FUSED");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool lookahead_on = [] {
+        const char* v = std::getenv("STRATA_SM75_IQ3_LOOKAHEAD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool padded_on = [] {
+        const char* v = std::getenv("STRATA_SM75_IQ3_PADDED_ACT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const bool request_padded = g_sm75_iq3_padded_override >= 0 ? g_sm75_iq3_padded_override != 0 : padded_on;
+    const bool request_lookahead = g_sm75_iq3_lookahead_override >= 0 ? g_sm75_iq3_lookahead_override != 0 : lookahead_on;
+    const bool request_iq3 = g_iq3_fused_gu_override >= 0 ? g_iq3_fused_gu_override != 0 : iq3_fused_on;
+    const bool request_moe = g_sm75_moe_fused_override >= 0 ? g_sm75_moe_fused_override != 0 : moe_fused_on;
+    const bool moe_shape = L.n_embd == 2560 && L.n_ff == 640 && (L.gu_type == 18 || L.gu_type == 21) &&
+                           (L.d_type == 20 || L.d_type == 42) && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0;
+    if (((request_iq3 && em0 == 4 && (L.gu_type == 18 || L.gu_type == 21)) ||
+         ((request_moe || request_lookahead || request_padded) && em0 == 4 && moe_shape))) {
+        static int cc[64] = {};
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (!cc[dev]) {
+                int major = 0, minor = 0;
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+                cc[dev] = strata::is_sm75(major, minor) ? (major == 7 && minor == 5 ? 3 : 2) : 1;
+            }
+            sm75_iq3_fused = request_iq3 && cc[dev] >= 2;
+            sm75_moe_fused = request_moe && moe_shape && cc[dev] >= 2;
+            sm75_iq3_lookahead = request_lookahead && em0 == 4 && moe_shape && cc[dev] == 3 && !g_old_kernels;
+            sm75_iq3_padded = request_padded && em0 == 4 && moe_shape && cc[dev] == 3 && !g_old_kernels;
+        }
+    }
+#endif
+    const bool fused_gu = !nib_layout(L) && L.had_block == 0 && (em0 == 8 || sm75_iq3_fused || sm75_moe_fused || sm75_iq3_lookahead || sm75_iq3_padded) && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -7215,6 +7402,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+#if !defined(__HIPCC__)
+        const size_t pad_sh = (size_t) LDS_NT * ((((L.n_embd / 32) * 9 + 31) & ~31) * sizeof(int));
+        if (sm75_iq3_padded && sm75_iq3_lookahead) {
+            if (L.gu_type == 18) native_gu_fused_kernel<18, true, true><<<gl, 256, pad_sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else native_gu_fused_kernel<21, true, true><<<gl, 256, pad_sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            if (g_sm75_iq3_lookahead_override == 1) ++g_sm75_iq3_lookahead_launches;
+        } else if (sm75_iq3_padded) {
+            if (L.gu_type == 18) native_gu_fused_kernel<18, false, true><<<gl, 256, pad_sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else native_gu_fused_kernel<21, false, true><<<gl, 256, pad_sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        } else if (sm75_iq3_lookahead) {
+            if (L.gu_type == 18) native_gu_fused_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else native_gu_fused_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            if (g_sm75_iq3_lookahead_override == 1) ++g_sm75_iq3_lookahead_launches;
+        } else
+#endif
         switch (L.gu_type) {
             case 8:  native_gu_fused_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 10: native_gu_fused_kernel<10><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -7236,6 +7438,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: native_gu_fused_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
         check("native_expert_grouped/gu fused");
+        if (timing) expert_sample_fused_boundary_kernel<<<1, 1, 0, s>>>(timing);
     }
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
@@ -7252,7 +7455,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_GS
             default: break;
         }
-        if (gs_done) check("native_expert_grouped/gu+swiglu");
+        if (gs_done) {
+            check("native_expert_grouped/gu+swiglu");
+            if (timing) expert_sample_fused_boundary_kernel<<<1, 1, 0, s>>>(timing);
+        }
     }
     {   // BW-MEASURE: which gate/up form ran: 1 = fused gate/up/SwiGLU/q8_1 (em 8), 2 = GU_SWIGLU one launch, 3 = separate gate/up + SwiGLU launches
 #if STRATA_EXP_LAYOUTS
@@ -7268,6 +7474,33 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (g_exp_phase != 2 && !gs_done) {
 #endif
 #if STRATA_EXP_LAYOUTS
+    // Opt-in, one GU format on sm75 only. Keep em0 and the entire down dispatch unchanged.
+    static const int sm75_expdec_gu_type = [] {
+        const char* v = std::getenv("STRATA_SM75_EXPDEC_GU_TYPE");
+        return v && std::strcmp(v, "22") == 0 ? 22 : 0;
+    }();
+    bool selected_expdec_gu = false;
+#if !defined(__HIPCC__)
+    if (em0 == 4 && sm75_expdec_gu_type != 0 && L.gu_type == sm75_expdec_gu_type &&
+        !nib_layout(L) && !g_old_kernels && expdec_mode() && expdec_gu_ok(L)) {
+        static int per_dev[64];   // 0 unknown, 1 other, 2 sm75
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (!per_dev[dev]) {
+                int major = 0, minor = 0;
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+                per_dev[dev] = strata::is_sm75(major, minor) ? 2 : 1;
+            }
+            if (per_dev[dev] == 2) {
+                selected_expdec_gu = expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up);
+                if (selected_expdec_gu)
+                    strata::dispatch::notef("sm75 selected EXPDEC GU type %ld", L.gu_type);
+            }
+        }
+    }
+#endif
+    if (!selected_expdec_gu) {
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
@@ -7312,8 +7545,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #if STRATA_EXP_LAYOUTS
     }
+    }   // !selected_expdec_gu
 #endif
     check("native_expert_grouped/gu");
+    if (timing) gpu_stamp(timing, 1, stream);
     if (g_exp_phase == 3) return;   // the bench: gate/up only
     const long long nh = (long long) cap_entries * L.n_ff;
 #if defined(STRATA_HIP_GFX906)
@@ -7335,6 +7570,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                                                                 (int) L.n_ff, hq);
     }
     check("native_expert_grouped/swiglu");
+    if (timing) gpu_stamp(timing, 2, stream);
     }
     if (g_exp_phase == 1) return;
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows

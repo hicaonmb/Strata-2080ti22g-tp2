@@ -153,6 +153,7 @@
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/program/par_counters.hpp"
+#include "strata/program/verify_window_trace.hpp"
 #if defined(__linux__)
 #include <execinfo.h>
 #include <fcntl.h>
@@ -3667,6 +3668,7 @@ std::atomic<bool> g_prompt_stop_req{false};
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
+
 int main(int argc, char** argv) {
 #endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
@@ -5213,6 +5215,28 @@ int main(int argc, char** argv) {
     if (!o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
+    }
+    // Offline diagnostics use the existing serial serve chain, including layer splits.
+    const auto trace_env_path = [](const char* name) -> std::string {
+        const char* p = std::getenv(name); return p == nullptr ? std::string{} : std::string(p);
+    };
+    const std::string verify_record_path = trace_env_path("STRATA_VERIFY_WINDOW_RECORD");
+    const std::string verify_replay_path = trace_env_path("STRATA_VERIFY_WINDOW_REPLAY");
+    const bool verify_trace_on = !verify_record_path.empty() || !verify_replay_path.empty();
+    if (verify_trace_on) {
+        const auto env_on = [](const char* name) { const char* v = std::getenv(name); return v && v[0] && v[0] != '0'; };
+        if ((!verify_record_path.empty() && !verify_replay_path.empty()) || !o.serve || o.batch != 0 ||
+            o.pipeline_windows != 0 || o.spec_split || o.spec <= 0 || o.adapt_swaps != 0 ||
+            o.adapt_async > 0 || o.prompt_cache != 0 || o.pcie_frac < 0.0 || o.pcie_frac_auto ||
+            env_on("STRATA_SPEC_PROB") || env_on("STRATA_SPLIT_OVERLAP") || env_on("STRATA_FS_SLOTS") ||
+            env_on("STRATA_FOLLOW") || env_on("STRATA_FOLLOW_DIR") || env_on("STRATA_RAM_ADAPT") ||
+            env_on("STRATA_RAM_ADAPT2") || o.remote_expert_opt || o.peer_device >= 0 || o.expert_cache_remote[0] > 0) {
+            std::fprintf(stderr, "strata: window record/replay is offline only: requires --serve, --spec >0, --batch 0, "
+                         "--pipeline-windows 0, --adapt-swaps 0, --adapt-async 0, --prompt-cache 0, fixed PCIe share; "
+                         "rejects spec-prob, split overlap, follow, RAM adaptation and simultaneous record/replay\n");
+            return 2;
+        }
+        std::fprintf(stderr, "strata: OFFLINE verify-window diagnostic; raw output/final_R checks do not prove full session state equivalence\n");
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
@@ -21421,6 +21445,15 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (verify_trace_on) {
+                static bool trace_request_seen = false;
+                if (trace_request_seen || !req_sp.greedy || req_sp.penalty_last_n != 0 || !req_bias.empty() ||
+                    !req_allowed.empty() || req_hold_n > 0 || admit_slot >= 0 || resume != 0 || geni || req_prefill_only) {
+                    std::printf("ERR window diagnostic accepts one cold serial greedy GEN without penalties, bias, hold or admission\n");
+                    return 2;
+                }
+                trace_request_seen = true;
+            }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -21957,6 +21990,12 @@ int main(int argc, char** argv) {
                 };
                 // the serial loop's window size over the chain's outputs from index `from` (`avail` of them)
                 auto t_rule = [&](const float* pr, int from, int avail) {
+                    const int room = std::max(1, std::min(S_mtp, 1 + avail - from));
+                    // STRATA_SPEC_COST: the same cost-per-committed-token rule the serial loop's chain decides by
+                    // (DraftPolicy::keep_draft over the measured round times), not the flat --spec-min-p floor.  A
+                    // window here changes only which drafts are verified; every emitted token is still the serial
+                    // loop's (the caller's own rule for A and B alike).
+                    if (spec_cost) return std::min(room, policy.best_rows_for(pr + from, avail - from, S_mtp));
                     int T = S_mtp;
                     if (req_spec_min_p > 0.0) {
                         T = 1;
@@ -22662,7 +22701,85 @@ int main(int argc, char** argv) {
             auto draft_df2 = [&](int) -> bool { return false; };
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
-            while (!pl_ran && !cancelled && produced_n < cap_now()) {
+            strata::program::VerifyWindowTrace window_trace;
+            double trace_capture_ms = 0, trace_verify_ms = 0, trace_commit_ms = 0, trace_io_ms = 0;
+            int64_t trace_count = 0;
+            std::vector<float> trace_rows;
+            auto trace_hash = [&](int rows, uint64_t& hash) -> bool {
+                auto& last_ver = stage_ver(n_stages - 1);
+                const strata::core::OnDevice on(last_ver.device());
+                trace_rows.resize((size_t) rows * (size_t) (g.hc * g.n_embd));
+                if (cudaMemcpy(trace_rows.data(), last_ver.final_R_all(), trace_rows.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "window trace final_R copy failed"; return false;
+                }
+                hash = strata::program::VerifyWindowTrace::hash_bytes(trace_rows.data(), trace_rows.size() * sizeof(float));
+                return true;
+            };
+            if (verify_trace_on) {
+                if (merge_T != 0 || cancelled || pl_ran || gated_proposal) {
+                    std::printf("ERR unsupported merged/cancelled/pipelined/proposal window diagnostic\n"); return 2;
+                }
+                const bool opened = !verify_record_path.empty()
+                    ? window_trace.begin(verify_record_path, ids, max_new, o.max_context, ver.max_t(), err)
+                    : window_trace.load(verify_replay_path, ids, max_new, o.max_context, ver.max_t(), err);
+                if (!opened) { std::printf("ERR %s\n", err.c_str()); return 2; }
+                // Capture every stage before timing verify or commit. DFlash2 allocations stay live.
+                const auto tc = Clock::now();
+                for (int st = 0; st < n_stages; ++st) {
+                    const int dev = st == 0 || split_same ? strata::core::primary_device() : stages[(size_t) st - 1]->dev;
+                    const strata::core::OnDevice on(dev);
+                    if (!stage_ver(st).capture_all(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                }
+                trace_capture_ms = std::chrono::duration<double, std::milli>(Clock::now() - tc).count();
+            }
+            // STRATA_STAGE_TIMING=1: break down legacy ms_host for serial decode, including any merged first window.
+            static const bool stage_timing = [] {
+                const char* value = std::getenv("STRATA_STAGE_TIMING");
+                return value != nullptr && std::strcmp(value, "1") == 0;
+            }();
+            const bool time_stages = stage_timing && o.batch <= 0 && !pl_ran;
+            double stage_host_at_start = 0;
+            const int64_t stage_windows_at_start = time_stages ? ver.windows : 0;
+            if (time_stages)
+                for (int st = 0; st < n_stages; ++st) {
+                    auto& v = stage_ver(st);
+                    stage_host_at_start += v.ms_host;
+                    v.set_stage_timing(true);
+                }
+            if (!verify_replay_path.empty()) {
+                // Fixed recorded trajectory: no source selection, drafter, or acceptance calculation.
+                bool replay_eos = false;
+                for (const auto& w : window_trace.windows) {
+                    if (replay_eos || produced_n >= max_new || w.pos != p || w.input[0] != x) {
+                        std::printf("ERR replay trajectory ended before recorded window\n"); return 1;
+                    }
+                    for (int32_t t : w.input) if (t >= ver.vocab()) { std::printf("ERR replay input outside vocabulary\n"); return 2; }
+                    drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+                    std::vector<int32_t> raw((size_t) w.T);
+                    const auto tv = Clock::now();
+                    if (!ver.run(w.T, w.input.data(), w.pos, win_pool_fn, win_pool_user, raw.data(), err) || drive.d.failed) {
+                        std::printf("ERR replay verify %s\n", err.c_str()); return 1;
+                    }
+                    trace_verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - tv).count();
+                    const auto ti = Clock::now(); uint64_t hash = 0;
+                    if (!trace_hash(w.T, hash) || raw != w.output || hash != w.hash || ver.nonfinite_row() >= 0) {
+                        std::printf("ERR replay window %lld pos=%lld raw-output/final_R mismatch: %s\n", (long long) trace_count, (long long) w.pos, err.c_str()); return 1;
+                    }
+                    trace_io_ms += std::chrono::duration<double, std::milli>(Clock::now() - ti).count();
+                    const auto tk = Clock::now();
+                    if (!ver.commit(w.keep, err) || !ver.wait_commit(err)) { std::printf("ERR replay commit %s\n", err.c_str()); return 1; }
+                    trace_commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk).count();
+                    for (int i = 0; i < w.keep; ++i) consumed.push_back(w.input[(size_t) i]);
+                    for (int i = 0; i < w.keep && produced_n < max_new && !replay_eos; ++i) {
+                        const int32_t y = raw[(size_t) i]; std::printf("T %d\n", y); ++produced_n;
+                        replay_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    }
+                    x = raw[(size_t) w.keep - 1]; p += w.keep; ++trace_count; ++rounds;
+                }
+                if (!replay_eos && produced_n < max_new) { std::printf("ERR replay incomplete generated trajectory\n"); return 1; }
+                finish = replay_eos ? "stop" : "length";
+            }
+            while (verify_replay_path.empty() && !pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -22992,6 +23109,16 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
+                strata::program::VerifyWindowRecord trace_window;
+                if (!verify_record_path.empty()) {
+                    trace_verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw0).count();
+                    const auto ti = Clock::now();
+                    trace_window.pos = p; trace_window.T = T;
+                    trace_window.input.assign(window.begin(), window.begin() + T);
+                    trace_window.output.assign(outv.begin(), outv.begin() + T); // before follow/acceptance
+                    if (!trace_hash(T, trace_window.hash)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    trace_io_ms += std::chrono::duration<double, std::milli>(Clock::now() - ti).count();
+                }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
@@ -23063,6 +23190,7 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
+                const auto trace_commit_start = verify_trace_on ? Clock::now() : Clock::time_point{};
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
@@ -23077,6 +23205,15 @@ int main(int argc, char** argv) {
                     }
                     finish = "nonfinite";
                     break;
+                }
+                if (!verify_record_path.empty()) {
+                    if (!ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    trace_commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - trace_commit_start).count();
+                    const auto ti = Clock::now();
+                    trace_window.keep = a + 1;
+                    if (!window_trace.append(trace_window, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    ++trace_count;
+                    trace_io_ms += std::chrono::duration<double, std::milli>(Clock::now() - ti).count();
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
@@ -23219,6 +23356,18 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+            }
+            if (verify_trace_on) {
+                if (!verify_record_path.empty()) {
+                    if (std::strcmp(finish, "length") != 0 && std::strcmp(finish, "stop") != 0) {
+                        std::printf("ERR interrupted window record has no complete footer\n"); return 1;
+                    }
+                    if (!window_trace.finish(trace_count, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                }
+                std::fprintf(stderr, "strata: OFFLINE window %s windows=%lld capture_ms=%.3f verify_ms=%.3f commit_ms=%.3f trace_io_ms=%.3f; "
+                             "verify/commit exclude drafter; hashes cover final_R only, not complete session state\n",
+                             verify_replay_path.empty() ? "record" : "replay", (long long) trace_count,
+                             trace_capture_ms, trace_verify_ms, trace_commit_ms, trace_io_ms);
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
@@ -23572,6 +23721,22 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
+            if (time_stages) {
+                double host = -stage_host_at_start, prefetch = 0, gather = 0, overlap = 0;
+                for (int st = 0; st < n_stages; ++st) {
+                    auto& v = stage_ver(st);
+                    const auto& t = v.stage_timing();
+                    host += v.ms_host;
+                    prefetch += t.ple_prefetch;
+                    gather += t.ple_gather;
+                    overlap += t.ple_gather_overlap;
+                    v.set_stage_timing(false);
+                }
+                std::fprintf(stderr, "strata stage timing: windows=%lld ms_host=%.6f ms_ple_prefetch=%.6f "
+                                     "ms_ple_gather=%.6f ms_ple_gather_overlap=%.6f ms_host_remainder=%.6f\n",
+                             (long long) (ver.windows - stage_windows_at_start), host, prefetch, gather, overlap,
+                             host - prefetch - gather - overlap);
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",

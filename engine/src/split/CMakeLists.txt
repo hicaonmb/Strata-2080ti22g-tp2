@@ -144,6 +144,11 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   find_package(Threads REQUIRED)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
+  # the CPU expert kernels (expert_layout): strata_split_df2 lists the same target, but its PUBLIC list does not
+  # reach this link line in this tree, so name it here as well (local 4-card sm75 experiment).
+  if(TARGET strata_kernels_cpu)
+    target_link_libraries(${_t} PRIVATE strata_kernels_cpu)
+  endif()
   if(_sp_df2)
     target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
     target_link_libraries(${_t} PRIVATE strata_split_df2)

@@ -1436,15 +1436,25 @@ void ExpertPool::dep_task(int i) {
     while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
+    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        for (int t = 0; t < mjobs_[e].nt; ++t)
+            if (q2_native_kernels(nfmt->d_type)) act_quant_any(sb.ff[t], FF, sb.a2[t]);
+            else native_quant_h(f, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
     }
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+    if (q2_native_kernels(nfmt->d_type)) {
+        // The two-phase path's ActQ quantizer and row kernel, after this expert's GU publication.
+        const ActQ* a2[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
+                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        return;
+    }
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
@@ -1565,7 +1575,15 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
-        if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
+        // Opt-in: let Q2_0 down rows use the same per-expert dependency as native down rows.
+        // GU Q2_0 keeps its two-phase path. Check overrides too: a cold job may carry its own offsets.
+        static const bool dep_q2 = [] { const char* v = std::getenv("STRATA_POOL_DEP_Q2"); return v && v[0] == '1' && v[1] == '\0'; }();
+        bool dep_formats = !q2_native_kernels(f.gu_type) && (!q2_native_kernels(f.d_type) || dep_q2);
+        for (int e = 0; dep_q2 && dep_formats && e < nb; ++e) {
+            const NativeFmt& ef = mjobs_[e].fmt != nullptr ? *mjobs_[e].fmt : f;
+            dep_formats = !q2_native_kernels(ef.gu_type) && (!q2_native_kernels(ef.d_type) || dep_q2);
+        }
+        if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && dep_formats) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;

@@ -22,6 +22,9 @@
 #pragma once
 
 #include <cstdio>
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "strata/kernels/expert_snapshot.hpp"
+#endif
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
@@ -454,6 +457,17 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
+    /// Extra breakdown of ms_host for serial serving's decode windows (run). Reset when enabled for a request.
+    struct StageTiming {
+        double ple_prefetch = 0;        ///< row-id preparation and prefetch calls
+        double ple_gather = 0;          ///< legacy timed gather span, including its publication fences
+        double ple_gather_overlap = 0;  ///< the same early gather span also billed to legacy host staging
+    };
+    void set_stage_timing(bool on) {
+        stage_timing_on_ = on;
+        if (on) stage_timing_ = {};
+    }
+    const StageTiming& stage_timing() const { return stage_timing_; }
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
@@ -463,6 +477,11 @@ public:
     std::string route_stats_report();
 
 private:
+    StageTiming stage_timing_;
+    bool stage_timing_on_ = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    strata::kernels::ExpertSnapshot expert_snapshot_;
+#endif
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
@@ -651,6 +670,30 @@ private:
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
+    // Opt-in per-layer supply diagnostics; no allocation or logging on the default path.
+    bool supply_diag_ = false;
+    bool supply_critical_ = false;
+    bool compute_sample_ = false;
+    unsigned long long* head_timing_ = nullptr;
+    unsigned long long* proj_timing_ = nullptr;
+    struct ProjectionTiming {
+        int type = -1, n_in = 0, n_out = 0, cols = 0, il = 0;
+        int64_t calls = 0;
+        double ms = 0;
+    };
+    // Per window width, layer, token group and projection role.
+    std::vector<ProjectionTiming> proj_timing_rows_;
+    std::vector<unsigned long long> proj_timing_host_;
+    struct HeadTiming {
+        int64_t windows = 0, fallback = 0, invalid = 0;
+        double proj = 0, graph_pick = 0, materialize = 0, sampler = 0, sync = 0, host_total = 0;
+    };
+    HeadTiming head_timing_by_t_[strata::kernels::kVerifyLongT + 1] = {};
+    unsigned long long* expert_sample_ = nullptr; // layer/group/VRAM-or-PCIe, six words per call
+    struct ComputeSample { double hc_ms=0, proj_ms=0, gu_ms=0, quant_ms=0, down_ms=0; int64_t calls=0, groups=0, entries=0; };
+    std::vector<ComputeSample> compute_samples_;
+    struct SupplyDiag { double host_ms = 0, gpu_reach_ms = 0, cpu_rows_path_ms = 0; int64_t calls = 0, rows = 0, cpu_jobs = 0, pcie_groups = 0, gpu_samples = 0; };
+    std::vector<SupplyDiag> supply_layers_;
     double prof_t_sum_[strata::kernels::kVerifyLongT + 1][2][kProfPer] = {};   // the same per window size T (1..16), for profile_by_t_report
     int64_t prof_t_win_[strata::kernels::kVerifyLongT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS

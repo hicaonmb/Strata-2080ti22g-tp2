@@ -299,11 +299,18 @@ public:
     /// Draft `idx` (0-based, probability p) was just computed: update `st` and say whether to compute draft idx + 1.
     /// idx == 0 starts a new chain.  `cap` = the widest window (rows).
     bool keep_draft(ChainState& st, int idx, float p, int cap) const;
+    /// The window this policy would verify for a proposal whose draft probabilities are `p[0..n)` (the rule keep_draft
+    /// applies, run to its end), without the probes that time an unmeasured width.  The pipelined loop's window rule
+    /// (--pipeline-windows): it picks the size by measured cost per committed token, as the serial loop's chain does.
+    /// A dry run: no state of the policy changes.
+    int best_rows_for(const float* p, int n, int cap) const;
     /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
 
 private:
+    /// keep_draft's rule; `probe` false: never retarget the width to an unmeasured size (best_rows_for's dry run).
+    bool keep_draft_impl(ChainState& st, int idx, float p, int cap, bool probe) const;
     static int bucket(int match);
     double mtp_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds

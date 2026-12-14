@@ -820,6 +820,12 @@ Verifier::~Verifier() {
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
     if (prof_pin_) cudaFreeHost(prof_pin_);
+    if (expert_sample_) cudaFree(expert_sample_);
+    if (head_timing_) cudaFree(head_timing_);
+    if (proj_timing_) cudaFree(proj_timing_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    strata::kernels::expert_snapshot_destroy(expert_snapshot_);
+#endif
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     for (cudaStream_t s : df_side_)
@@ -1259,7 +1265,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::fprintf(stderr, "strata verify trace (#649): on\n");
 #endif
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (const char* value = std::getenv("STRATA_EXPERT_SNAPSHOT_LAYER")) expert_snapshot_.layer = std::atoi(value);
+    if (const char* value = std::getenv("STRATA_EXPERT_SNAPSHOT_MIN_POS")) expert_snapshot_.min_pos = std::atoll(value);
+    const int snap_layer = expert_snapshot_.layer;
+    if (const char* path = std::getenv("STRATA_EXPERT_SNAPSHOT"); path && path[0] && lb_ <= snap_layer && le_ > snap_layer) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if (!lay.native || snap_layer < 0 || (size_t) snap_layer >= lay.fmt.size()) { err = "expert snapshot requires a native layer"; return false; }
+        const auto& f = lay.fmt[(size_t) snap_layer];
+        if ((f.gu_type != 18 && f.gu_type != 21) || f.had_d || f.had_gu || strata::core::nibble::layer(snap_layer).on) {
+            err = "expert snapshot requires raw IQ3_XXS/IQ3_S without Hadamard/nibble"; return false;
+        }
+        strata::kernels::ExpertSnapshotHeader h;
+        h.cap = (uint64_t) max_t_ * K; h.tokens = max_t_; h.n_embd = f.n_embd; h.n_ff = f.n_ff; h.blob_bytes = f.bytes;
+        if (!strata::kernels::expert_snapshot_init(expert_snapshot_, strata::kernels::expert_snapshot_payload_bytes(h), path, err)) return false;
+    }
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (env_on("STRATA_PROJECTION_TIMING")) {
+        const size_t slots = (size_t)g.n_layers * 8;
+        proj_timing_rows_.resize(slots * (strata::kernels::kVerifyLongT + 1));
+        proj_timing_host_.resize(slots * 2);
+        if (cudaMalloc((void**)&proj_timing_, slots * 2 * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemset(proj_timing_, 0, slots * 2 * sizeof(unsigned long long)) != cudaSuccess) { err = "projection timing allocation failed"; return false; }
+    }
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (env_on("STRATA_HEAD_TIMING") && last_stage() && head_ && head_->loaded() && !head_->is_split()) {
+        if (cudaMalloc((void**)&head_timing_, 6 * sizeof(unsigned long long)) != cudaSuccess) {
+            err = "head timing allocation failed"; return false;
+        }
+    }
+#endif
     prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    compute_sample_ = env_on("STRATA_COMPUTE_SAMPLE") && !prof_on_;
+    supply_critical_ = env_on("STRATA_SUPPLY_CRITICAL") && !prof_on_;
+    supply_diag_ = env_on("STRATA_SUPPLY_DIAG") || supply_critical_;
+    if (supply_diag_) supply_layers_.resize((size_t) g.n_layers);
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
         const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
@@ -1270,7 +1312,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cudaGetLastError();
         }
     }
-    if (prof_on_) {
+    if (compute_sample_) {
+        const size_t words = (size_t) g.n_layers * 2 * 2 * 6;
+        if (cudaMalloc((void**) &expert_sample_, words * 8) != cudaSuccess) { err = "compute sample allocation failed"; return false; }
+        cudaMemset(expert_sample_, 0, words * 8);
+        compute_samples_.resize((size_t) g.n_layers * 17);
+    }
+    if (prof_on_ || supply_critical_ || compute_sample_) {
         const size_t np = (size_t) g.n_layers * kProfPer + 4;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
@@ -1514,7 +1562,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window's rows each read their own slot's indexer: in line unless STRATA_BATCH_SIDE_MIXER=1
     const bool sidem = side_mixer && (!batch_rec_ || batch_side);
     auto stamp = [&](int64_t l, int i, int grp) {
-        if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
+        if ((prof_on_ || compute_sample_) && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
@@ -1814,7 +1862,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
-            return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
+            return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, ((prof_on_ || compute_sample_) && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
@@ -1845,16 +1893,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
+        int projection_role = 0;
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
-            if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            const bool q6 = !batch_rec_ && g_mmvq_il() && strata::kernels::sm75_q6_projection_on(w->native_type, n_in, n_out, n);
+#else
+            const bool q6 = false;
+#endif
+            const bool il = q6 || (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out));
+            const int slot = proj_timing_ && !batch_rec_ && !side_proj && T <= kVerifyLongT && projection_role < 4
+                                 ? (int)l * 8 + grp * 4 + projection_role++ : -1;
+            if (slot >= 0) {
+                auto& d = proj_timing_rows_[(size_t)T * g.n_layers * 8 + slot];
+                d.type = w->native_type;
+                d.n_in = n_in; d.n_out = n_out; d.cols = n; d.il = il;
+            }
+            if (il) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
                     il_ready = true;
                 }
-                strata::kernels::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
+                if (slot >= 0) gpu_stamp(proj_timing_, slot * 2, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (q6) strata::kernels::sm75_q6_projection(w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
+                else
+#endif
+                    strata::kernels::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
             } else {
+                if (slot >= 0) gpu_stamp(proj_timing_, slot * 2, cs);
                 native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
             }
+            if (slot >= 0) gpu_stamp(proj_timing_, slot * 2 + 1, cs);
         };
         try {
             if (!is_qsa_layer(g, l)) {
@@ -2817,8 +2886,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                strata::kernels::ExpertSnapshotHeader snap;
+                const bool snapshot = expert_snapshot_.device && l == expert_snapshot_.layer && vram;
+                if (snapshot) {
+                    snap.layer = l; snap.tokens = n; snap.cap = cap; snap.grid = gy;
+                    snap.n_embd = L.n_embd; snap.n_ff = L.n_ff; snap.blob_bytes = L.bytes;
+                    snap.gu_type = L.gu_type; snap.d_type = L.d_type;
+                    strata::kernels::expert_snapshot_before(expert_snapshot_, snap, gp, gs, gn, p_dst, p_tok,
+                        nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                }
+#endif
+#if defined(CUDART_VERSION) || defined(STRATA_USE_HIP)
+                if (compute_sample_) native_expert_grouped_sampled(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                      nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy,
+                                      expert_sample_ + ((size_t) l * 4 + grp * 2 + (vram ? 0 : 1)) * 6);
+                else
+#endif
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (snapshot) strata::kernels::expert_snapshot_after(expert_snapshot_, snap, hit_scratch_, dst_buf, cs);
+#endif
             } else {
                 moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
@@ -2905,6 +2994,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
+            // Opt-in critical-path sampling, keeping the production fused wait/copy and combine paths.
+            // The interval includes wait + CPU row copy/add, so it is an upper bound on exposed CPU wait.
+            if (supply_critical_ && prof_ != nullptr && l >= 18 && l <= 24)
+                gpu_stamp(prof_, (int) (l * kProfPer + grp * 2), cs);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -2935,6 +3028,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (supply_critical_ && prof_ != nullptr && l >= 18 && l <= 24)
+                gpu_stamp(prof_, (int) (l * kProfPer + grp * 2 + 1), cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -3101,6 +3196,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
+                if (head_timing_ && T <= kFusedGrMaxT) gpu_stamp(head_timing_, 0, cs);
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs);   // (else the fused read wrote this chunk's image at xq_)
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                              ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
@@ -3124,6 +3220,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
       }   // the head's column chunks
+        if (head_timing_ && T <= kFusedGrMaxT) gpu_stamp(head_timing_, 1, cs);
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
@@ -3141,6 +3238,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
     }
     stamp(g.n_layers, 1, 0);
+    if (head_timing_ && T <= kFusedGrMaxT) gpu_stamp(head_timing_, 2, cs);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
     return true;
 }
@@ -3206,6 +3304,42 @@ std::string Verifier::route_stats_report() {
 }
 
 std::string Verifier::profile_report() {
+    if (proj_timing_) for (size_t i = 0; i < proj_timing_rows_.size(); ++i) {
+        auto& d = proj_timing_rows_[i];
+        if (!d.calls) continue;
+        const size_t slots = (size_t)g_->n_layers * 8;
+        std::fprintf(stderr, "strata projection timing: device %d T %zu layer %zu role %zu type %d in %d out %d cols %d il %d calls %lld ms %.6f\n",
+                     device_, i / slots, (i % slots) / 8, i % 4, d.type, d.n_in, d.n_out,
+                     d.cols, d.il, (long long)d.calls, d.ms);
+        d.calls = 0; d.ms = 0;
+    }
+    if (head_timing_) for (int t = 1; t <= strata::kernels::kVerifyLongT; ++t) {
+        auto& d = head_timing_by_t_[t];
+        if (!d.windows && !d.invalid) continue;
+        std::fprintf(stderr, "strata head timing: device %d T %d windows %lld invalid %lld fallback %lld "
+                     "proj_ms %.6f graph_pick_ms %.6f materialize_ms %.6f sampler_ms %.6f sync_ms %.6f host_total_ms %.6f\n",
+                     device_, t, (long long)d.windows, (long long)d.invalid, (long long)d.fallback,
+                     d.proj, d.graph_pick, d.materialize, d.sampler, d.sync, d.host_total);
+        d = HeadTiming{};
+    }
+    if (compute_sample_) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        for (size_t l = 0; l < (size_t) g_->n_layers; ++l) for (int t=1; t<=16; ++t) {
+            auto& d=compute_samples_[l*17+t]; if (!d.calls) continue;
+            const auto& f=lay.fmt[l];
+            std::fprintf(stderr,"strata compute sample: device %d layer %zu T %d gu %d down %d calls %lld groups %lld entries %lld gu_ms %.4f quant_ms %.4f down_ms %.4f hc_ms %.4f proj_ms %.4f\n",device_,l,t,f.gu_type,f.d_type,(long long)d.calls,(long long)d.groups,(long long)d.entries,d.gu_ms,d.quant_ms,d.down_ms,d.hc_ms,d.proj_ms);
+            d=ComputeSample{};
+        }
+    }
+    if (supply_diag_) {
+        for (size_t l = 0; l < supply_layers_.size(); ++l) {
+            const auto& d = supply_layers_[l];
+            if (d.calls) std::fprintf(stderr, "strata supply layer: device %d layer %zu calls %lld rows %lld cpu_jobs %lld pcie_groups %lld host_ms %.3f gpu_reach_ms %.3f cpu_rows_path_ms %.3f gpu_samples %lld\n",
+                                     device_, l, (long long) d.calls, (long long) d.rows, (long long) d.cpu_jobs,
+                                     (long long) d.pcie_groups, d.host_ms, d.gpu_reach_ms, d.cpu_rows_path_ms, (long long) d.gpu_samples);
+        }
+        for (auto& d : supply_layers_) d = SupplyDiag{};
+    }
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
@@ -3846,11 +3980,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (expert_snapshot_.device && !strata::kernels::expert_snapshot_arm(expert_snapshot_, pos0, cs_, err)) return false;
+#endif
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
+        // A prelaunched window does not bill this staging span to ms_host.
+        const bool time_prefetch = stage_timing_on_ && !pre;
+        const auto tp = time_prefetch ? Clock::now() : Clock::time_point{};
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
@@ -3858,6 +3998,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             prev[1] = tokens[t];
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        if (time_prefetch) stage_timing_.ple_prefetch += ms_since(tp);
     }
 #if defined(STRATA_VERIFY_HGL)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
@@ -3871,7 +4012,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            ms_host += ms_since(tp);
+            const double gather_ms = ms_since(tp);
+            ms_host += gather_ms;
+            if (stage_timing_on_) {
+                stage_timing_.ple_gather += gather_ms;
+                // The outer ms_host charge from t0 below also includes this same span.
+                stage_timing_.ple_gather_overlap += gather_ms;
+            }
         }
         *(volatile uint32_t*) h_flag_ = 1;
         flag_raised = true;
@@ -3985,7 +4132,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
-            ms_host += ms_since(tp);
+            const double gather_ms = ms_since(tp);
+            ms_host += gather_ms;
+            if (stage_timing_on_) stage_timing_.ple_gather += gather_ms;
         } else {
             *flag = 1;
         }
@@ -4081,6 +4230,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
+        if (supply_diag_) {
+            auto& d = supply_layers_[(size_t) l];
+            ++d.calls; d.rows += n; d.cpu_jobs += sink_.cpu_jobs;
+            d.pcie_groups += sink_.counts[2];
+            d.host_ms += ms_since(b);
+            d.gpu_reach_ms += std::chrono::duration<double, std::milli>(b - a).count();
+        }
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
@@ -4113,7 +4269,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            ms_host += ms_since(tp);
+            const double gather_ms = ms_since(tp);
+            ms_host += gather_ms;
+            if (stage_timing_on_) stage_timing_.ple_gather += gather_ms;
         }
         if (!(test_stall && k + 1 == steps)) *flag = want;
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
@@ -4136,6 +4294,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (expert_snapshot_.device && !strata::kernels::expert_snapshot_flush(expert_snapshot_, err)) return false;
+#endif
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -4164,6 +4325,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (expert_snapshot_.device && !strata::kernels::expert_snapshot_flush(expert_snapshot_, err)) return false;
+#endif
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -4177,6 +4341,47 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         copy_used_ = false;
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
+    if (proj_timing_ && T <= kVerifyLongT && !g_side_mixer() &&
+        cudaMemcpy(proj_timing_host_.data(), proj_timing_, proj_timing_host_.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess) {
+        for (int64_t l = lb_; l < le_; ++l) for (int grp = 0; grp < G; ++grp) for (int role = 0; role < 4; ++role) {
+            const size_t slot = l * 8 + grp * 4 + role;
+            auto& d = proj_timing_rows_[(size_t)T * g.n_layers * 8 + slot];
+            const auto a = proj_timing_host_[2 * slot], b = proj_timing_host_[2 * slot + 1];
+            if (d.type >= 0 && a && b > a) {
+                ++d.calls;
+                d.ms += (b - a) * 1e-6;
+            }
+        }
+    }
+    if (compute_sample_ && prof_ != nullptr && T <= 16) {
+        cudaMemcpy(prof_h_.data(), prof_, prof_h_.size()*8, cudaMemcpyDeviceToHost);
+        std::vector<unsigned long long> ex((size_t) g.n_layers*24);
+        cudaMemcpy(ex.data(),expert_sample_,ex.size()*8,cudaMemcpyDeviceToHost);
+        auto gap=[](auto a,auto b){return a && b>=a ? double(b-a)*1e-6 : 0.0;};
+        for (int64_t l=lb_;l<le_;++l) {
+            auto& d=compute_samples_[(size_t)l*17+T]; ++d.calls;
+            auto at=[&](int i){return prof_h_[(size_t)l*kProfPer+i];};
+            d.hc_ms+=gap(at(0),at(1))+gap(at(16),at(32));
+            if (is_qsa_layer(g,l)) d.proj_ms+=gap(at(1),at(7))+gap(at(9),at(10))+gap(at(14),at(16));
+            else d.proj_ms+=gap(at(1),at(2))+gap(at(6),at(16));
+            for(int grp=0;grp<G;++grp) for(int tier=0;tier<2;++tier) {
+                auto* v=ex.data()+((size_t)l*4+grp*2+tier)*6;
+                d.groups+=v[4];d.entries+=v[5];
+                d.gu_ms+=gap(v[0],v[1]);d.quant_ms+=gap(v[1],v[2]);d.down_ms+=gap(v[2],v[3]);
+            }
+        }
+    }
+    if (supply_critical_ && prof_ != nullptr) {
+        cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
+        for (int64_t l = std::max<int64_t>(lb_, 18); l < std::min<int64_t>(le_, 25); ++l) {
+            auto& d = supply_layers_[(size_t) l];
+            for (int grp = 0; grp < G; ++grp) {
+                const auto a = prof_h_[(size_t) l * kProfPer + grp * 2];
+                const auto b = prof_h_[(size_t) l * kProfPer + grp * 2 + 1];
+                if (a && b >= a) { d.cpu_rows_path_ms += (double) (b - a) * 1e-6; ++d.gpu_samples; }
+            }
+        }
+    }
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
@@ -4191,6 +4396,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+        using HeadClock = std::chrono::steady_clock;
+        const bool ht = head_timing_ && sampled && T <= kFusedGrMaxT && !measure && spec_q_ == nullptr;
+        const bool fallback = ht && head_bitplane_used_;
+        const auto ht0 = ht ? HeadClock::now() : HeadClock::time_point{};
+        if (ht) gpu_stamp(head_timing_, 3, cs_);
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
@@ -4226,10 +4436,31 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         if (judged) ++spec_windows;
-        else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        else {
+            if (ht) gpu_stamp(head_timing_, 4, cs_);
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        }
+        if (ht) gpu_stamp(head_timing_, 5, cs_);
+        const auto hs0 = ht ? HeadClock::now() : HeadClock::time_point{};
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
+        }
+        if (ht) {
+            const auto end = HeadClock::now();
+            unsigned long long stamps[6]{};
+            auto& d = head_timing_by_t_[T];
+            if (cudaMemcpy(stamps, head_timing_, sizeof(stamps), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                !stamps[0] || !std::is_sorted(stamps, stamps + 6)) {
+                ++d.invalid;
+            } else {
+                auto ms = [&](int i) { return (stamps[i+1] - stamps[i]) * 1e-6; };
+                ++d.windows; d.fallback += fallback;
+                d.proj += ms(0); d.graph_pick += ms(1);
+                d.materialize += ms(3); d.sampler += ms(4);
+                d.sync += std::chrono::duration<double, std::milli>(end - hs0).count();
+                d.host_total += std::chrono::duration<double, std::milli>(end - ht0).count();
+            }
         }
     }
     if (measure) {
