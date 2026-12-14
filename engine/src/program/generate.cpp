@@ -1,4 +1,13 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/tap_plan.hpp"
+
+// --draft-tap block-input: the prompt path taps the layer AFTER each requested id (core/tap_plan.hpp layer_of), so the prefill staging is keyed by the
+// tapped layer while the pack's order (its landing's slot order) is kept.
+static std::vector<int> df2_prefill_taps(const std::vector<int>& requested, bool block) {
+    std::vector<int> t = requested;
+    if (block) for (int& x : t) ++x;
+    return t;
+}
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -1185,6 +1194,7 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
+    bool draft_tap_block = false;
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -4154,6 +4164,14 @@ int main(int argc, char** argv) {
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            const std::string v = next("--draft-tap");
+            if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
+            else if (v != "output") {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                return 2;
+            }
+        }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
             if (o.draft_fallback != "mtp" && o.draft_fallback != "none") {
@@ -8297,6 +8315,12 @@ int main(int argc, char** argv) {
             if (why == nullptr) {
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err)) {
                     use_df2 = true;
+                    if (o.draft_tap_block && strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                        std::fprintf(stderr, "strata generate: --draft-tap block-input: %s names a target layer of the model's last two (%zu taps, %d layers); "
+                                             "the layer after it is not there, so the drafter's tap rows would be short\n",
+                                     o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
+                        return 1;
+                    }
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
                     // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
@@ -13401,7 +13425,7 @@ int main(int argc, char** argv) {
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers());   // (stage 0 gets its taps below, as on one card)
+                if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
                 if (overlap)
@@ -13514,7 +13538,7 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
@@ -13580,7 +13604,8 @@ int main(int argc, char** argv) {
                     const int64_t row = pos0 - dland.first;
                     if (row < 0 || row + rows > 2048) { e = "DFlash2 prompt taps: rows outside the landing"; return false; }
                     const size_t w = (size_t) dland.nt[(size_t) k] * N * 4;
-                    cudaError_t ce = cudaMemcpy2DAsync(dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N, ntot * N * 4, taps, w, w,
+                    // the stage's staging rows are [every pack tap][n_embd] (prefill allocates the pack's width): its own slots are one contiguous range
+                    cudaError_t ce = cudaMemcpy2DAsync(dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N, ntot * N * 4, taps, ntot * N * 4, w,
                                                        (size_t) rows, cudaMemcpyDefault, dland.cs[(size_t) k]);
                     if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
                     if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps: ") + cudaGetErrorString(ce); return false; }
@@ -13602,7 +13627,7 @@ int main(int argc, char** argv) {
             dland.first = first;
             dland.flushed = -1;
             for (auto& r : dland.reached) r = -1;
-            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
+            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2_prefill_taps(df2.tap_layers(), o.draft_tap_block), first, 2048, o.draft_tap_block);
         };
 #endif
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
@@ -20205,7 +20230,7 @@ int main(int argc, char** argv) {
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                else sp.set_taps(df2_prefill_taps(df2.tap_layers(), o.draft_tap_block), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -24316,7 +24341,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2_prefill_taps(df2.tap_layers(), o.draft_tap_block), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -24663,7 +24688,7 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

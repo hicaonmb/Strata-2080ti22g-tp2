@@ -1302,17 +1302,17 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st) {
+void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, void* st, int* peer_cells, int* peer_ncells) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
+    k_idx_score_tc<<<dim3(((max_pools + QSC_KEYS - 1) / QSC_KEYS + QSC_PPC - 1) / QSC_PPC, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, peer_cells, peer_ncells);
     ck_launch("qsa_select");
 }
 
-void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
+void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
@@ -1357,7 +1357,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 }
 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
+         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
          Rope base, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
@@ -1372,9 +1372,33 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         ck_launch("qsa");
         return;
     }
+#if !FNX_HIP
+    static const int dec_qsa = (int) env_int("FNX_DEC_QSA", 3);   // bit 0: tc_dec scorer, bit 1: multi-blk select
+    if (T <= 4 && (dec_qsa & 1)) {
+        const int np = (max_pools + QSC_KEYS - 1) / QSC_KEYS;
+        k_idx_score_tc_dec<<<(np + QSC_DEC_PPC - 1) / QSC_DEC_PPC, 128, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+    } else {
+        k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
+    }
+    if (T <= 4 && (dec_qsa & 2)) {
+        unsigned* d_bhist = nullptr;
+        unsigned* d_meta = nullptr;
+        cudaGetSymbolAddress((void**) &d_bhist, g_qsa_bhist);
+        cudaGetSymbolAddress((void**) &d_meta, g_qsa_meta);
+        k_idx_sel_h1<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_bhist);
+        k_idx_sel_pick1<<<T, 256, 0, s>>>(d_bhist, pos0, n_cells, d_meta);
+        k_idx_sel_h2<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_meta, d_bhist);
+        k_idx_sel_pick2<<<T, 256, 0, s>>>(d_bhist, pos0, card, cells, n_cells, d_meta);
+        k_idx_sel_emit<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, d_meta, d_bhist);
+    } else {
+        k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    }
+    ck_launch("qsa");
+#else
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa");
+#endif
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
@@ -1426,10 +1450,10 @@ size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
     if (T == 0) return;   // an empty half of a one-row chunk
-#if !FNX_HIP && FNX_ARCH >= 80
+#if !FNX_HIP && FNX_ARCH >= 75
     // FNX_PFX_ATTN_I8: the INT8 tensor-core kernel (attn_prompt_i8.cuh) on int8 K/V pages, on by default on NVIDIA sm_80+ for the IQ3_S-type files and off for the others (UD-Q4_K_XL lost agent-A8 and A10 with it); FNX_PFX_ATTN_I8=0/1 overrides; HIP keeps the f16 kernel
     static const int i8_env = (int) env_int("FNX_PFX_ATTN_I8", -1);
-    const bool i8 = i8_env >= 0 ? i8_env != 0 : attn_i8_default();
+    const bool i8 = i8_env >= 0 ? i8_env != 0 : (FNX_ARCH >= 80 && attn_i8_default());
     if (i8 && g.q8) {
         static bool attr[64] = {};
         int dev = 0;
@@ -2009,8 +2033,9 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     // FNX_PFX_GDN_TC: on by default on NVIDIA sm_80+ except for the IQ3_S-type sets (FNX_PFX_GDN_TC=0/1 overrides): Strata's tensor-core chunk scan (gdn_tc_prompt.cuh); false -> this card cannot run it, the sub-chunk kernels below do
     static const int gdn_tc_env = (int) fnx::env_int("FNX_PFX_GDN_TC", -1);   // -1: the file decides (gdn_tc_set_default)
     const bool gdn_tc = gdn_tc_env >= 0 ? gdn_tc_env != 0 : g_gdn_tc_default.load();
-    if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s)) {
-        k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+    bool norm_done = false;
+    if (gdn_tc && gdn_tc_run(xc, ab, dt, a, S, y32, nk, nv, vmap, C, s, qkvz, nw, eps, &norm_done)) {
+        if (!norm_done) k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
         ck_launch("gdn_prompt");
         return;
     }

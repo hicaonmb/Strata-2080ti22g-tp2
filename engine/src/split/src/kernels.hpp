@@ -216,13 +216,13 @@ void set_prompt_rows(int rows);
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
                float eps, Rope base, void* st);
 // the scores and the selection of rows whose query is in q
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st);
+void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
+                int card, void* st, int* peer_cells = nullptr, int* peer_ncells = nullptr);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
-void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
+void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, uint16_t* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st);
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
+         uint16_t* pooled, const KvPages& g, float* q, uint16_t* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
          Rope base, int card, void* st);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's

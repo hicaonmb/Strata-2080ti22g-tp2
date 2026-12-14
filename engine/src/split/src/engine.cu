@@ -122,6 +122,35 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
     int peer_parts = 0;
+#if !FNX_HOSTRING && !FNX_HIP
+    if (env_int("FNX_PEER", 1) != 0) {
+        bool ok = true;
+        for (int c = 0; c < NCARD && ok; ++c) {
+            for (int d = 0; d < NCARD && ok; ++d) {
+                if (c == d) continue;
+                int can = 0;
+                ck(cudaDeviceCanAccessPeer(&can, m.cards[c].dev, m.cards[d].dev), "canAccessPeer");
+                if (!can) ok = false;
+            }
+        }
+        if (ok) {
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
+                for (int d = 0; d < NCARD; ++d) {
+                    if (c == d) continue;
+                    const cudaError_t pe = cudaDeviceEnablePeerAccess(m.cards[d].dev, 0);
+                    if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled)
+                        throw std::runtime_error("cudaDeviceEnablePeerAccess: " + std::string(cudaGetErrorString(pe)));
+                }
+            }
+            peer_on = true;
+            peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+            pf_peer_ = env_int("FNX_PF_PEER", 1) != 0;
+            std::fprintf(stderr, "fnx: NVLink/CUDA P2P enabled between %d cards (device-memory rings%s)\n",
+                         NCARD, pf_peer_ ? ", prompt P2P push" : "");
+        }
+    }
+#endif
 #if FNX_HIP
     {
         std::vector<int> devs;
@@ -149,6 +178,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         void* p = nullptr;
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
+        own_dev(p);
+        return p;
+    };
+#elif !FNX_HOSTRING
+    auto pxalloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        ck(cudaMalloc(&p, bytes), "FNX_PEER: cudaMalloc");
+        ck(cudaMemset(p, 0, bytes), "peer mailbox clear");
         own_dev(p);
         return p;
     };
@@ -255,7 +292,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_pooled.assign(NL, nullptr);
         b->qsa_y = dalloc<float>((size_t) MAXT * qsa_rows());
         b->qsa_q = dalloc<float>((size_t) MAXT * 512);
-        b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
+        b->qsa_scores = dalloc<uint16_t>((size_t) MAXT * (max_ctx / 4));
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
@@ -283,7 +320,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-#if FNX_HIP
+#if FNX_HIP || !FNX_HOSTRING
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
@@ -295,8 +332,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
+#if FNX_HOSTRING
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                          "no peer probe, IOMMU and BAR1 checks skipped\n");
+#endif
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;

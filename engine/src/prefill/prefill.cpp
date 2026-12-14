@@ -1800,7 +1800,8 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs (the others arrive from the other stages)
     for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
     if (mine == 0) return true;
-    if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
+    // [rows][every pack tap][n_embd]: the row stride is the pack's tap count on every stage, so one callback can copy its slot range
+    if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * layers.size() * (size_t) n_embd * 4) != cudaSuccess) {
         (void) cudaGetLastError();
         tap_dev_ = nullptr;
         err = "the prompt staging of the DFlash2 taps does not fit in VRAM";
@@ -4366,7 +4367,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     for (int l : tap_layers_) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_) && l < g.n_layers - 1) tap_local_.push_back(l);
     if (!tap_local_.empty()) {
         if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
+            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
             (void) cudaGetLastError();
             tap_dev_ = nullptr;
             err = "prefill: the DFlash2 tap staging does not fit in VRAM";
@@ -9314,6 +9315,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    // block-input taps (--draft-tap block-input): the tap IS this layer's attention input - the hc mix just produced it in
+                    // `mixed` - where the DF-08 path below would tap the layer's completed output.  Same staging, same slot order, same
+                    // positions, so the drafter's window is built from the tensor it was trained on during the prompt too.
+                    if (tap_on && tap_block_input_ && tap_slot[(size_t) l] >= 0) {
+                        const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
+                        if (lo < T) {
+                            float* dst = tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N +
+                                         (size_t) tap_slot[(size_t) l] * (size_t) N;
+                            if (cudaMemcpy2DAsync(dst, (size_t) tap_layers_.size() * (size_t) N * 4, m.mixed + lo * N, (size_t) N * 4,
+                                                  (size_t) N * 4, (size_t) (T - lo), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                                err = "prefill: the block-input tap copy failed";
+                                return false;
+                            }
+                        }
+                    }
+#endif
                     if (half == 0 && !core::is_qsa_layer(g, l)) {
                         // ======================= GDN (run_impl's) =======================
                         const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),

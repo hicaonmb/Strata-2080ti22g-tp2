@@ -19,6 +19,7 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
     g.n_expert_used = 8;
     g.n_ff = 512;
     g.n_ff_shexp = 512;
+    g.n_mtp_layers = 1;
     return g;
 }();
 
