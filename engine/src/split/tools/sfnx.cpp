@@ -736,12 +736,16 @@ struct Server {
         }
     }
 
-    // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
+    // a prompt read's progress for request seq: PP (done total ms rate, rate over the freshly read tokens only, so a
+    // cache-reused prefix does not inflate it), the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+    std::function<void(int, int, long long, int)> progress(int slot, long seq) {
+        return [this, slot, seq](int done, int total, long long ms, int fresh) {
+            const long long ms_safe = ms > 0 ? ms : 1;
+            char rate[32];
+            std::snprintf(rate, sizeof(rate), "%.1f", (double) fresh * 1000.0 / (double) ms_safe);
+            say("PP " + std::to_string(done) + " " + std::to_string(total) + " " + std::to_string(ms) + " " + rate);
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
